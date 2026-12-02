@@ -47,7 +47,7 @@ export type CheckpointRevertRequest = {
   projectId: string
   rootId: string
   checkpoint: string
-  /** Root-relative paths; empty means every file changed since the checkpoint. */
+  /** Root-relative paths from that turn's change list (at least one). */
   paths: string[]
 }
 

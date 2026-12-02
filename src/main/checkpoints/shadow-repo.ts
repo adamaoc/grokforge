@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve, sep } from 'node:path'
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import type { TurnChangedFile, TurnChangeStatus } from '../../shared/agent/checkpoint-contract'
 import { TURN_CHANGES_MAX_FILES_PER_ROOT } from '../../shared/agent/checkpoint-contract'
+import { resolveRealPathWithinRoots } from '../workspace/path-guard'
 
 /**
  * A shadow git repository that snapshots one workspace root without touching the user's
@@ -71,6 +72,13 @@ function assertSafeRelativePath(workTree: string, rel: string): string {
   if (abs !== root && !abs.startsWith(root + sep)) throw new ShadowRepoError(`Path escapes root: ${rel}`)
   return abs
 }
+
+/** `.git` (any case) anywhere in the path: never snapshotted, never reverted. */
+function touchesGitDir(rel: string): boolean {
+  return rel.split(/[\\/]+/).some((seg) => seg.toLowerCase() === '.git')
+}
+
+const CHECKPOINT_ID = /^[0-9a-f]{7,64}$/
 
 export class ShadowRepo {
   constructor(
@@ -175,20 +183,75 @@ export class ShadowRepo {
     }
   }
 
-  /** Restore `relPaths` (or everything changed) to their state at `checkpoint`. */
+  private recordPath(checkpoint: string): string {
+    if (!CHECKPOINT_ID.test(checkpoint)) throw new ShadowRepoError('Invalid checkpoint id')
+    return join(this.gitDir, 'turns', `${checkpoint}.json`)
+  }
+
+  /**
+   * Diff against `checkpoint` and store the result as that turn's change list. Revert only
+   * ever acts on paths in this list, so it cannot touch files the turn did not change.
+   */
+  async captureTurnChanges(checkpoint: string): Promise<TurnChangedFile[]> {
+    const files = await this.changesSince(checkpoint)
+    const target = this.recordPath(checkpoint)
+    mkdirSync(dirname(target), { recursive: true })
+    writeFileSync(target, JSON.stringify({ files }), 'utf8')
+    return files
+  }
+
+  /** The change list recorded at the end of the turn, or null if there is none. */
+  recordedChanges(checkpoint: string): TurnChangedFile[] | null {
+    try {
+      const parsed = JSON.parse(readFileSync(this.recordPath(checkpoint), 'utf8')) as { files?: unknown }
+      return Array.isArray(parsed.files) ? (parsed.files as TurnChangedFile[]) : null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Restore `relPaths` to their state at `checkpoint`. Every path must be on the turn's
+   * recorded change list; a file is deleted only when the turn recorded it as added.
+   * Nothing is changed unless every path passes validation.
+   */
   async revert(checkpoint: string, relPaths: string[]): Promise<string[]> {
-    const targets = relPaths.length
-      ? relPaths
-      : (await this.changesSince(checkpoint)).map((f) => f.path)
-    const reverted: string[] = []
-    for (const rel of targets) {
+    if (relPaths.length === 0) throw new ShadowRepoError('No files to revert.')
+    const recorded = this.recordedChanges(checkpoint)
+    if (!recorded) {
+      throw new ShadowRepoError('This turn has no recorded change list, so it cannot be reverted here.')
+    }
+    const byPath = new Map(recorded.map((f) => [f.path, f]))
+    const realRoot = [{ path: this.workTree }]
+
+    const plan: Array<{ rel: string; target: string; status: TurnChangeStatus }> = []
+    for (const rel of new Set(relPaths)) {
       const abs = assertSafeRelativePath(this.workTree, rel)
-      if (await this.existsAt(checkpoint, rel)) {
+      if (touchesGitDir(rel)) throw new ShadowRepoError(`Refusing to revert inside .git: ${rel}`)
+      const entry = byPath.get(rel)
+      if (!entry) throw new ShadowRepoError(`Not changed by this turn: ${rel}`)
+      // Resolve the parent through symlinks; the entry itself may be a link the turn added.
+      const realParent = await resolveRealPathWithinRoots(dirname(abs), realRoot)
+      if (!realParent) throw new ShadowRepoError(`Path leaves the workspace root: ${rel}`)
+      plan.push({ rel, target: join(realParent, basename(abs)), status: entry.status })
+    }
+
+    const reverted: string[] = []
+    for (const { rel, target, status } of plan) {
+      if (status === 'added') {
+        const st = (() => {
+          try {
+            return lstatSync(target)
+          } catch {
+            return null
+          }
+        })()
+        if (st && !st.isDirectory()) rmSync(target, { force: true })
+        reverted.push(rel)
+      } else if (await this.existsAt(checkpoint, rel)) {
         await this.run(['checkout', checkpoint, '--', rel])
-      } else if (existsSync(abs)) {
-        rmSync(abs, { force: true })
+        reverted.push(rel)
       }
-      reverted.push(rel)
     }
     return reverted
   }

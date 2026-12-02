@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -49,12 +49,13 @@ describe('ShadowRepo', () => {
     writeFileSync(join(work, 'README.md'), 'changed\n')
     writeFileSync(join(work, 'src', 'new.js'), 'new\n')
     rmSync(join(work, 'src', 'app.js'))
+    const files = await repo.captureTurnChanges(cp)
 
     await repo.revert(cp, ['README.md'])
     expect(readFileSync(join(work, 'README.md'), 'utf8')).toBe('# Demo\n')
     expect(existsSync(join(work, 'src', 'new.js'))).toBe(true)
 
-    await repo.revert(cp, [])
+    await repo.revert(cp, files.map((f) => f.path))
     expect(existsSync(join(work, 'src', 'new.js'))).toBe(false)
     expect(readFileSync(join(work, 'src', 'app.js'), 'utf8')).toBe('console.log(1)\n')
     expect(await repo.changesSince(cp)).toEqual([])
@@ -69,7 +70,44 @@ describe('ShadowRepo', () => {
 
   it('refuses paths outside the work tree', async () => {
     const cp = await repo.snapshot('before')
+    await repo.captureTurnChanges(cp)
     await expect(repo.revert(cp, ['../outside.txt'])).rejects.toThrow(/escapes/)
+  })
+
+  it('only reverts paths on the turn change list and never deletes .git or ignored files', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: work })
+    const cp = await repo.snapshot('before')
+    writeFileSync(join(work, 'README.md'), 'changed\n')
+    await repo.captureTurnChanges(cp)
+
+    await expect(repo.revert(cp, ['.git/HEAD'])).rejects.toThrow(/\.git/)
+    await expect(repo.revert(cp, ['secret.txt'])).rejects.toThrow(/Not changed by this turn/)
+    await expect(repo.revert(cp, ['README.md', 'src/app.js'])).rejects.toThrow(/Not changed/)
+    await expect(repo.revert(cp, [])).rejects.toThrow(/No files/)
+    expect(existsSync(join(work, '.git', 'HEAD'))).toBe(true)
+    expect(readFileSync(join(work, 'secret.txt'), 'utf8')).toBe('ignored\n')
+    // The failed batch changed nothing, not even the valid README.md entry.
+    expect(readFileSync(join(work, 'README.md'), 'utf8')).toBe('changed\n')
+  })
+
+  it('refuses to revert without a recorded change list', async () => {
+    const cp = await repo.snapshot('before')
+    writeFileSync(join(work, 'README.md'), 'changed\n')
+    await expect(repo.revert(cp, ['README.md'])).rejects.toThrow(/no recorded change list/)
+  })
+
+  it('refuses a path whose parent is a symlink out of the work tree', async () => {
+    const outside = join(base, 'outside')
+    mkdirSync(outside)
+    writeFileSync(join(outside, 'keep.txt'), 'keep\n')
+    symlinkSync(outside, join(work, 'link'))
+    const cp = await repo.snapshot('before')
+    await repo.captureTurnChanges(cp)
+    // Forge a record entry for a path through the link.
+    const record = join(base, 'shadow', 'root.git', 'turns', `${cp}.json`)
+    writeFileSync(record, JSON.stringify({ files: [{ path: 'link/keep.txt', status: 'added', additions: 1, deletions: 0 }] }))
+    await expect(repo.revert(cp, ['link/keep.txt'])).rejects.toThrow(/leaves the workspace/)
+    expect(existsSync(join(outside, 'keep.txt'))).toBe(true)
   })
 
   it('never touches the user repository in the work tree', async () => {

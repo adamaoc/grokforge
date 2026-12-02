@@ -8,6 +8,7 @@ import type {
 } from '../../shared/agent/checkpoint-contract'
 import type { GrokProjectManifest, Root } from '../project/manifest'
 import { scheduleWorkspaceFilesystemRefresh } from '../workspace/fs-notify'
+import { resolveRealPathWithinRoots } from '../workspace/path-guard'
 import { shadowRepoForRoot } from './service'
 
 const MAX_DIFF_TEXT_BYTES = 1024 * 1024
@@ -26,7 +27,7 @@ const RevertSchema = z.object({
   projectId: z.string().min(1),
   rootId: z.string().min(1),
   checkpoint: CheckpointId,
-  paths: z.array(RelPath).max(500),
+  paths: z.array(RelPath).min(1).max(500),
 })
 
 type CurrentProject = () => { projectId: string | null; manifest: GrokProjectManifest | null }
@@ -64,7 +65,8 @@ export function registerCheckpointIpc(deps: { getCurrentProject: CurrentProject 
     const repo = shadowRepoForRoot(projectId, target.root, target.manifest)
     try {
       const before = await repo.fileAt(checkpoint, path)
-      const after = await readWorkTreeFile(join(target.root.path, path))
+      const real = await resolveRealPathWithinRoots(join(target.root.path, path), [target.root])
+      const after = real ? await readWorkTreeFile(real) : null
       const binary = Boolean((before && looksBinary(before)) || (after && looksBinary(after)))
       if (binary) return { ok: true, before: null, after: null, binary: true, truncated: false }
       const truncated =

@@ -45,7 +45,7 @@ export async function collectTurnChanges(
     const checkpoint = checkpoints.get(root.id)
     if (!checkpoint) continue
     try {
-      const files = await shadowRepoForRoot(projectId, root, manifest).changesSince(checkpoint)
+      const files = await shadowRepoForRoot(projectId, root, manifest).captureTurnChanges(checkpoint)
       if (files.length) {
         roots.push({ rootId: root.id, rootLabel: root.label || root.id, rootPath: root.path, checkpoint, files })
       }
