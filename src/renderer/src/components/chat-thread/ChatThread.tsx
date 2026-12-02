@@ -245,7 +245,7 @@ export function ChatThread({
             document.querySelector<HTMLTextAreaElement>("textarea.gf-chat-composer")?.focus(),
           );
         }}
-        onApprove={(request, scope) => void turn.respond(request, true, scope)}
+        onApprove={(request, scope, optionId) => void turn.respond(request, true, scope, optionId)}
         onReject={(request) => void turn.respond(request, false)}
         onCopyCommand={(request) => void copyCommand(request)}
         onStop={turn.cancel}

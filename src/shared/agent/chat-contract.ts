@@ -116,7 +116,14 @@ export type AgentApprovalRequest = {
   rootPath: string
   /** Proposed file changes to review before allowing (edits). */
   diffs?: AgentPermissionDiff[]
+  /**
+   * Named allow options when the agent offers more than one (e.g. how to leave plan mode).
+   * The card shows one button per choice and answers with its `optionId`.
+   */
+  choices?: AgentApprovalChoice[]
 }
+
+export type AgentApprovalChoice = { optionId: string; label: string }
 
 export type AgentApprovalResponse = {
   streamId: string
@@ -124,9 +131,11 @@ export type AgentApprovalResponse = {
   approved: boolean
   /** `turn`: also allow later edits for the rest of this turn. */
   scope?: 'once' | 'turn'
+  /** Which of `request.choices` was picked. */
+  optionId?: string
 }
 
-export type AgentApprovalDecision = { approved: boolean; scope: 'once' | 'turn' }
+export type AgentApprovalDecision = { approved: boolean; scope: 'once' | 'turn'; optionId?: string }
 
 export type AgentApprovalRespondResult = { ok: true } | { ok: false; error: string }
 

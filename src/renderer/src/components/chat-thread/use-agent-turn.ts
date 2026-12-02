@@ -246,10 +246,21 @@ export function useAgentTurn({ projectId, setMessages, messagesScrollRef, agentA
   }, []);
 
   const respond = useCallback(
-    async (request: AgentApprovalRequest, approved: boolean, scope: "once" | "turn" = "once") => {
+    async (
+      request: AgentApprovalRequest,
+      approved: boolean,
+      scope: "once" | "turn" = "once",
+      optionId?: string,
+    ) => {
       const api = window.electron?.agentApprovalRespond;
       if (!api) return;
-      const res = await api({ streamId: request.streamId, requestId: request.requestId, approved, scope });
+      const res = await api({
+        streamId: request.streamId,
+        requestId: request.requestId,
+        approved,
+        scope,
+        ...(optionId ? { optionId } : {}),
+      });
       if (!res.ok) {
         toast.error(res.error);
         return;

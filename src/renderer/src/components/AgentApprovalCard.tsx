@@ -70,7 +70,7 @@ function DiffBlock({ diff, rootPath }: { diff: AgentPermissionDiff; rootPath: st
 
 type Props = {
   request: AgentApprovalRequest
-  onApprove: (request: AgentApprovalRequest, scope: ApprovalScope) => void
+  onApprove: (request: AgentApprovalRequest, scope: ApprovalScope, optionId?: string) => void
   onReject: (request: AgentApprovalRequest) => void
   onCopy: (request: AgentApprovalRequest) => void
 }
@@ -100,6 +100,7 @@ export function AgentApprovalCard({ request, onApprove, onReject, onCopy }: Prop
         : `Run this command?`
   const HeadingIcon = isDelete ? Trash2 : kind === 'edit' ? FileDiff : kind === 'permission' ? ShieldQuestion : AlertTriangle
   const showRequestBlock = kind !== 'edit' || diffs.length === 0
+  const choices = request.choices ?? []
 
   return (
     <div
@@ -150,23 +151,38 @@ export function AgentApprovalCard({ request, onApprove, onReject, onCopy }: Prop
       ) : null}
 
       <div className="mt-3 flex flex-wrap gap-2">
-        <Button
-          type="button"
-          size="sm"
-          className="h-8 rounded-xl"
-          disabled={approveDisabled}
-          onClick={() => onApprove(request, 'once')}
-        >
-          {kind === 'edit' ? (
-            <>
-              <Check size={13} aria-hidden /> Allow edit
-            </>
-          ) : (
-            <>
-              <Play size={13} aria-hidden /> {kind === 'permission' ? 'Allow' : 'Run'}
-            </>
-          )}
-        </Button>
+        {choices.map((choice, i) => (
+          <Button
+            key={choice.optionId}
+            type="button"
+            size="sm"
+            variant={i === 0 ? 'default' : 'outline'}
+            className={cn('h-8 rounded-xl', i > 0 && 'border-zinc-700')}
+            disabled={approveDisabled}
+            onClick={() => onApprove(request, 'once', choice.optionId)}
+          >
+            <Check size={13} aria-hidden /> {choice.label}
+          </Button>
+        ))}
+        {choices.length === 0 ? (
+          <Button
+            type="button"
+            size="sm"
+            className="h-8 rounded-xl"
+            disabled={approveDisabled}
+            onClick={() => onApprove(request, 'once')}
+          >
+            {kind === 'edit' ? (
+              <>
+                <Check size={13} aria-hidden /> Allow edit
+              </>
+            ) : (
+              <>
+                <Play size={13} aria-hidden /> {kind === 'permission' ? 'Allow' : 'Run'}
+              </>
+            )}
+          </Button>
+        ) : null}
         {kind === 'edit' && !isDelete ? (
           <Button
             type="button"

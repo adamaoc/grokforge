@@ -24,7 +24,7 @@ type ChatMessageListProps = {
   readAloud: ReadAloudControls;
   showWelcomeSuggestions: boolean;
   onSelectWelcomePrompt: (text: string) => void;
-  onApprove: (request: AgentApprovalRequest, scope: ApprovalScope) => void;
+  onApprove: (request: AgentApprovalRequest, scope: ApprovalScope, optionId?: string) => void;
   onReject: (request: AgentApprovalRequest) => void;
   onCopyCommand: (request: AgentApprovalRequest) => void;
   onStop: () => void;

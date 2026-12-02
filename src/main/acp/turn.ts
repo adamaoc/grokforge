@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type {
+  AgentApprovalChoice,
   AgentApprovalDecision,
   AgentChatActivityPayload,
   AgentChatEventPayload,
@@ -12,7 +13,12 @@ import type {
 } from '../../shared/agent/chat-contract'
 import type { AgentProviderId } from '../../shared/agent/provider-contract'
 import type { GrokProjectManifest, Root } from '../project/manifest'
-import { assertWritableWorkspacePath, isPathWithinWorkspaceRoots } from '../workspace/path-guard'
+import {
+  canonicalizePath,
+  isPathWithinWorkspaceRoots,
+  resolveRealPathWithinRoots,
+  resolveWritableWorkspacePath,
+} from '../workspace/path-guard'
 import { ACP_AUTH_REQUIRED, JsonRpcError } from './json-rpc'
 import type { AcpClientHandlers } from './connection'
 import type {
@@ -23,6 +29,7 @@ import type {
   AcpSessionNotification,
   AcpToolCallFields,
 } from './protocol'
+import { isSensitiveAgentPath } from './sensitive-paths'
 import type { ManagedAcpSession } from './session-manager'
 
 /**
@@ -30,11 +37,15 @@ import type { ManagedAcpSession } from './session-manager'
  * stream into the existing `AgentChatEventPayload` contract the renderer already renders
  * (activity rows, approval cards, streamed markdown).
  *
- * Review model:
- * - Trust: the agent runs in its "ask first" mode; every edit / command permission becomes
- *   an approval card with the proposed diff.
- * - Velocity: edits are auto-allowed; commands and deletes still ask.
+ * Review model ("trust" = Review edits, "velocity" = Auto-accept):
+ * - Review edits: the agent runs in its "ask first" mode; every edit / command permission
+ *   becomes an approval card with the proposed diff.
+ * - Auto-accept: edits are auto-allowed; commands, deletes, mode switches, and edits to
+ *   sensitive paths (see `sensitive-paths.ts`) still ask.
  * - Plan: the agent's own plan mode when it has one, otherwise a plan-only instruction.
+ *
+ * The client side enforces this too: `fs/write_text_file` only writes content the user
+ * approved (or, in Auto-accept, non-sensitive paths); anything else gets its own card.
  */
 
 export type AcpTurnDeps = {
@@ -89,25 +100,58 @@ export function pickSessionModeId(
   return wanted.find((id) => ids.has(id)) ?? null
 }
 
-/** Auto-answer permissions that the current temperament does not need a human for. */
-export function shouldAutoAllow(kind: string | null | undefined, temperament: ReviewMode): boolean {
+/**
+ * Auto-answer permissions that the current review mode does not need a human for. Mode
+ * switches (e.g. leaving plan mode) always ask; edits to sensitive paths always ask.
+ */
+export function shouldAutoAllow(
+  kind: string | null | undefined,
+  temperament: ReviewMode,
+  touchesSensitivePath = false,
+): boolean {
   const k = kind ?? 'other'
   if (k === 'read' || k === 'search' || k === 'think') return true
   if (temperament !== 'velocity') return false
-  return k === 'edit' || k === 'move' || k === 'fetch' || k === 'switch_mode'
+  if (k === 'fetch') return true
+  return (k === 'edit' || k === 'move') && !touchesSensitivePath
+}
+
+/**
+ * Options that would take the agent out of GrokForge's review model (Claude's
+ * "bypass permissions" and classifier "auto" modes). Never picked or offered.
+ */
+export function isElevatedPermissionOption(option: AcpPermissionOption): boolean {
+  const id = String(option.optionId)
+  return /bypass/i.test(id) || /bypass/i.test(option.name ?? '') || /(^|[-_])auto$/i.test(id) || /\bauto mode\b/i.test(option.name ?? '')
 }
 
 export function pickPermissionOption(
   options: readonly AcpPermissionOption[],
   allow: boolean,
 ): AcpPermissionOption | null {
+  const candidates = allow ? options.filter((o) => !isElevatedPermissionOption(o)) : options
   const order = allow ? ['allow_once', 'allow_always'] : ['reject_once', 'reject_always']
   for (const kind of order) {
-    const hit = options.find((o) => o.kind === kind)
+    const hit = candidates.find((o) => o.kind === kind)
     if (hit) return hit
   }
   const prefix = allow ? 'allow' : 'reject'
-  return options.find((o) => String(o.kind).startsWith(prefix)) ?? null
+  return candidates.find((o) => String(o.kind).startsWith(prefix)) ?? null
+}
+
+/**
+ * Named allow choices for a mode switch with several allow options (Claude's ExitPlanMode
+ * offers "auto-accept edits" vs "manually approve edits"). Elevated options are dropped.
+ * Other requests get one plain Allow (one-shot), so they never persist "don't ask again".
+ */
+export function permissionChoices(
+  fields: AcpToolCallFields,
+  options: readonly AcpPermissionOption[],
+): AgentApprovalChoice[] | undefined {
+  if (fields.kind !== 'switch_mode') return undefined
+  const allow = options.filter((o) => String(o.kind).startsWith('allow') && !isElevatedPermissionOption(o))
+  if (allow.length < 2) return undefined
+  return allow.map((o) => ({ optionId: o.optionId, label: o.name || o.optionId }))
 }
 
 function truncate(text: string, max: number): string {
@@ -133,6 +177,63 @@ function displayPath(absPath: string, roots: readonly Root[]): string {
     }
   }
   return absPath
+}
+
+/** Diffs exactly as the agent sent them (no truncation); used to match later writes. */
+function rawDiffs(fields: AcpToolCallFields): Array<{ path: string; oldText: string | null; newText: string }> {
+  const out: Array<{ path: string; oldText: string | null; newText: string }> = []
+  for (const item of fields.content ?? []) {
+    if (item.type === 'diff') out.push({ path: item.path, oldText: item.oldText ?? null, newText: item.newText })
+  }
+  return out
+}
+
+function pathsOf(fields: AcpToolCallFields): string[] {
+  return [...(fields.locations ?? []).map((l) => l.path), ...rawDiffs(fields).map((d) => d.path)]
+}
+
+/** Root-relative path of `abs` (lexical) and of its symlink-resolved form. */
+async function relativeForms(abs: string, roots: readonly Root[]): Promise<string[]> {
+  const forms: string[] = []
+  const real = await canonicalizePath(abs).catch(() => null)
+  for (const root of roots) {
+    const realRoot = await canonicalizePath(root.path).catch(() => resolve(root.path))
+    for (const [base, p] of [
+      [resolve(root.path), resolve(abs)],
+      [realRoot, real],
+    ] as const) {
+      if (!p) continue
+      const rel = relative(base, p)
+      if (rel && !rel.startsWith('..') && !isAbsolute(rel)) forms.push(rel)
+    }
+  }
+  return forms
+}
+
+export async function touchesSensitivePath(paths: readonly string[], roots: readonly Root[]): Promise<boolean> {
+  for (const p of paths) {
+    const forms = await relativeForms(resolve(p), roots)
+    if (forms.some(isSensitiveAgentPath)) return true
+  }
+  return false
+}
+
+/**
+ * Contents an approved diff allows at its path. Agents send either the whole file or an
+ * old/new snippet (Claude's Edit tool); for a snippet, apply it to the current file once
+ * or everywhere (replace_all).
+ */
+export function expectedContentsForDiff(
+  diff: { oldText: string | null; newText: string },
+  current: string | null,
+): string[] {
+  const out = [diff.newText]
+  if (diff.oldText == null || current == null || !diff.oldText) return out
+  if (current.includes(diff.oldText)) {
+    out.push(current.replace(diff.oldText, () => diff.newText))
+    out.push(current.split(diff.oldText).join(diff.newText))
+  }
+  return out
 }
 
 export function collectDiffs(fields: AcpToolCallFields): AgentPermissionDiff[] {
@@ -171,12 +272,12 @@ export async function addSnippetLineNumbers(
   }
 }
 
-function approvalKindFor(fields: AcpToolCallFields, diffs: AgentPermissionDiff[]): ApprovalKind {
-  if (diffs.length > 0 || fields.kind === 'edit' || fields.kind === 'delete' || fields.kind === 'move') {
-    return 'edit'
-  }
+export function approvalKindFor(fields: AcpToolCallFields, diffs: AgentPermissionDiff[]): ApprovalKind {
+  // The declared kind wins: a command that also carries a diff is still a command.
   if (fields.kind === 'execute') return 'command'
-  return 'permission'
+  if (fields.kind === 'edit' || fields.kind === 'delete' || fields.kind === 'move') return 'edit'
+  if (fields.kind === 'switch_mode') return 'permission'
+  return diffs.length > 0 ? 'edit' : 'permission'
 }
 
 function buildContextText(input: AcpTurnInput, planFallback: boolean): string {
@@ -288,6 +389,9 @@ export async function runAcpTurn(deps: AcpTurnDeps, input: AcpTurnInput): Promis
   const streamId = payload.streamId
   const temperament: ReviewMode = payload.reviewMode ?? 'trust'
   const chatMode = payload.activeContext.chatMode
+  /** Review mode and Plan state for the rest of the turn; an approved mode switch changes them. */
+  let reviewNow: ReviewMode = temperament
+  let planActive = chatMode === 'plan'
   const newRequestId = deps.newRequestId ?? (() => Math.random().toString(36).slice(2, 12))
 
   const emit = deps.emit
@@ -418,6 +522,36 @@ export async function runAcpTurn(deps: AcpTurnDeps, input: AcpTurnInput): Promis
     }
   }
 
+  /** Writes the user approved this turn, by resolved path; consumed by `fs/write_text_file`. */
+  const approvedWrites = new Map<string, Array<{ oldText: string | null; newText: string }>>()
+  const grantWrites = (fields: AcpToolCallFields) => {
+    for (const d of rawDiffs(fields)) {
+      const key = resolve(d.path)
+      const list = approvedWrites.get(key) ?? []
+      list.push({ oldText: d.oldText, newText: d.newText })
+      approvedWrites.set(key, list)
+    }
+  }
+  const consumeWriteGrant = async (abs: string, content: string): Promise<boolean> => {
+    const list = approvedWrites.get(abs)
+    if (!list?.length) return false
+    const current = await readFile(abs, 'utf8').catch(() => null)
+    const idx = list.findIndex((d) => expectedContentsForDiff(d, current).includes(content))
+    if (idx < 0) return false
+    list.splice(idx, 1)
+    return true
+  }
+
+  /** Shows a card and waits; null when the turn was cancelled first. */
+  const askUser = async (request: AgentApprovalRequest): Promise<AgentApprovalDecision | null> => {
+    emit({ streamId, phase: 'approval_required', request })
+    try {
+      return await deps.requestApproval(request, signal)
+    } catch {
+      return null
+    }
+  }
+
   const requestPermission = async (
     params: AcpRequestPermissionParams,
   ): Promise<AcpRequestPermissionResult> => {
@@ -425,16 +559,21 @@ export async function runAcpTurn(deps: AcpTurnDeps, input: AcpTurnInput): Promis
     const fields = mergeToolCall(params.toolCall)
     const diffs = collectDiffs(fields)
     const kind = approvalKindFor(fields, diffs)
+    const isEditKind = fields.kind === 'edit' || fields.kind === 'move'
+    const sensitive = await touchesSensitivePath(pathsOf(fields), manifest.roots)
 
-    const answer = (allow: boolean): AcpRequestPermissionResult => {
-      const option = pickPermissionOption(params.options, allow)
-      return option
-        ? { outcome: { outcome: 'selected', optionId: option.optionId } }
-        : { outcome: { outcome: 'cancelled' } }
+    const answer = (allow: boolean, optionId?: string): AcpRequestPermissionResult => {
+      const picked = optionId ? params.options.find((o) => o.optionId === optionId) : undefined
+      const option = picked ?? pickPermissionOption(params.options, allow)
+      if (!option) return { outcome: { outcome: 'cancelled' } }
+      if (allow && isEditKind) grantWrites(fields)
+      return { outcome: { outcome: 'selected', optionId: option.optionId } }
     }
 
-    if (shouldAutoAllow(fields.kind, temperament)) return answer(true)
-    if (allowEditsThisTurn && kind === 'edit' && fields.kind !== 'delete') return answer(true)
+    if (shouldAutoAllow(fields.kind, reviewNow, sensitive)) return answer(true)
+    // "Allow all edits this turn" covers edits and moves only: never commands, deletes,
+    // mode switches, or sensitive paths, even when their payload carries a diff.
+    if (allowEditsThisTurn && isEditKind && !sensitive) return answer(true)
     await addSnippetLineNumbers(diffs, manifest.roots)
 
     const command = rawInputString(fields.rawInput, 'command')
@@ -444,6 +583,7 @@ export async function runAcpTurn(deps: AcpTurnDeps, input: AcpTurnInput): Promis
       .join('\n\n')
     const title = fields.title?.trim() || kindLabel(fields.kind)
     const destructive = fields.kind === 'delete'
+    const choices = permissionChoices(fields, params.options)
     const request: AgentApprovalRequest = {
       requestId: newRequestId(),
       streamId,
@@ -454,7 +594,9 @@ export async function runAcpTurn(deps: AcpTurnDeps, input: AcpTurnInput): Promis
         kind === 'edit'
           ? destructive
             ? 'Deleting cannot be reviewed as a diff. You can still undo the turn afterwards.'
-            : 'Nothing is written until you allow it. Every change can be undone after the turn.'
+            : sensitive
+              ? 'This file changes how the project runs or how approvals work, so it always asks.'
+              : 'Nothing is written until you allow it. Every change can be undone after the turn.'
           : kind === 'command'
             ? 'Commands always ask first, in every review mode.'
             : title,
@@ -466,28 +608,41 @@ export async function runAcpTurn(deps: AcpTurnDeps, input: AcpTurnInput): Promis
       rootLabel: root.label || root.id,
       rootPath: root.path,
       ...(diffs.length ? { diffs } : {}),
+      ...(choices ? { choices } : {}),
     }
 
     emitActivity(toolActivity(fields, 'awaiting_approval'))
-    emit({ streamId, phase: 'approval_required', request })
-    let approved: boolean
-    try {
-      const decision = await deps.requestApproval(request, signal)
-      approved = decision.approved
-      if (approved && decision.scope === 'turn' && kind === 'edit') allowEditsThisTurn = true
-    } catch {
-      return { outcome: { outcome: 'cancelled' } }
-    }
+    const decision = await askUser(request)
+    if (!decision) return { outcome: { outcome: 'cancelled' } }
+    const approved = decision.approved
+    if (approved && decision.scope === 'turn' && isEditKind) allowEditsThisTurn = true
     emitActivity(toolActivity(fields, approved ? 'running' : 'rejected'))
-    return answer(approved)
+    const chosen =
+      approved && decision.optionId && choices?.some((c) => c.optionId === decision.optionId)
+        ? decision.optionId
+        : undefined
+    const result = answer(approved, chosen)
+    const outcome = result.outcome
+    if (approved && fields.kind === 'switch_mode' && outcome.outcome === 'selected') {
+      // The user let the agent leave plan mode: follow the edit policy they picked.
+      const option = params.options.find((o) => o.optionId === outcome.optionId)
+      planActive = false
+      reviewNow = option && /accept/i.test(`${option.optionId} ${option.name}`) ? 'velocity' : 'trust'
+    }
+    return result
+  }
+
+  const assertOwnSession = (id: string) => {
+    if (id !== sessionId) throw new JsonRpcError(-32002, 'Unknown session.')
   }
 
   const readTextFile: AcpClientHandlers['readTextFile'] = async (params) => {
-    const abs = resolve(params.path)
-    if (!isPathWithinWorkspaceRoots(abs, manifest.roots)) {
+    assertOwnSession(params.sessionId)
+    const real = await resolveRealPathWithinRoots(resolve(params.path), manifest.roots)
+    if (!real) {
       throw new JsonRpcError(-32002, `GrokForge only shares files inside the project roots: ${params.path}`)
     }
-    const content = await readFile(abs, 'utf8')
+    const content = await readFile(real, 'utf8')
     if (params.line == null && params.limit == null) return { content }
     const lines = content.split('\n')
     const start = Math.max(0, (params.line ?? 1) - 1)
@@ -496,14 +651,50 @@ export async function runAcpTurn(deps: AcpTurnDeps, input: AcpTurnInput): Promis
   }
 
   const writeTextFile: AcpClientHandlers['writeTextFile'] = async (params) => {
+    assertOwnSession(params.sessionId)
+    if (signal.aborted) throw new JsonRpcError(-32002, 'The turn was cancelled.')
+    if (planActive) {
+      throw new JsonRpcError(-32002, 'GrokForge is in Plan mode: files are not changed. Reply with a plan instead.')
+    }
     const abs = resolve(params.path)
+    let real: string
     try {
-      assertWritableWorkspacePath(abs, manifest.roots, manifest.ignore ?? [])
+      real = await resolveWritableWorkspacePath(abs, manifest.roots, manifest.ignore ?? [])
     } catch (e) {
       throw new JsonRpcError(-32002, `GrokForge refused the write: ${e instanceof Error ? e.message : String(e)}`)
     }
-    await mkdir(dirname(abs), { recursive: true })
-    await writeFile(abs, params.content, 'utf8')
+
+    const sensitive = await touchesSensitivePath([abs], manifest.roots)
+    const granted = (await consumeWriteGrant(abs, params.content)) || (await consumeWriteGrant(real, params.content))
+    const autoOk = !sensitive && (reviewNow === 'velocity' || allowEditsThisTurn)
+    if (!granted && !autoOk) {
+      // Not something the user already approved: show exactly this write.
+      const before = await readFile(real, 'utf8').catch(() => null)
+      const decision = await askUser({
+        requestId: newRequestId(),
+        streamId,
+        kind: 'edit',
+        providerLabel: input.providerLabel,
+        detail: sensitive
+          ? 'This file changes how the project runs or how approvals work, so it always asks.'
+          : 'The agent is writing content you have not reviewed yet. Nothing is written until you allow it.',
+        body: displayPath(abs, manifest.roots),
+        rootId: root.id,
+        rootLabel: root.label || root.id,
+        rootPath: root.path,
+        diffs: [
+          {
+            path: abs,
+            oldText: before == null ? null : truncate(before, MAX_DIFF_CHARS),
+            newText: truncate(params.content, MAX_DIFF_CHARS),
+          },
+        ],
+      })
+      if (!decision?.approved) throw new JsonRpcError(-32002, 'The user rejected this write.')
+    }
+
+    await mkdir(dirname(real), { recursive: true })
+    await writeFile(real, params.content, 'utf8')
     changedPaths.add(abs)
     return null
   }

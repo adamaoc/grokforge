@@ -19,6 +19,7 @@ const ApprovalResponseSchema = z.object({
   requestId: z.string().min(1).max(128),
   approved: z.boolean(),
   scope: z.enum(['once', 'turn']).optional(),
+  optionId: z.string().min(1).max(256).optional(),
 })
 
 /**
@@ -69,7 +70,11 @@ export function registerAgentApprovalIpc(): void {
         return { ok: false, error: 'Approval request is no longer active.' }
       }
 
-      pending.resolve({ approved: payload.approved, scope: payload.scope ?? 'once' })
+      pending.resolve({
+        approved: payload.approved,
+        scope: payload.scope ?? 'once',
+        ...(payload.optionId ? { optionId: payload.optionId } : {}),
+      })
       return { ok: true }
     },
   )
