@@ -142,6 +142,7 @@ describe('runAcpTurn', () => {
       modes: { currentModeId: 'auto', availableModes: MODES },
       modelLabel: 'Opus 5.5',
       busy: true,
+      promptInFlight: false,
     }
     const events: AgentChatEventPayload[] = []
     const approvals: AgentCommandApprovalRequest[] = []

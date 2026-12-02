@@ -14,6 +14,7 @@ import { JsonRpcPeer } from '../json-rpc'
 import type { AcpPermissionOption } from '../protocol'
 import { isSensitiveAgentPath } from '../sensitive-paths'
 import type { ManagedAcpSession } from '../session-manager'
+import { acquireAcpSession, disposeAcpSession, setAcpConnectionFactoryForTests } from '../session-manager'
 import {
   approvalKindFor,
   expectedContentsForDiff,
@@ -110,6 +111,7 @@ describe('ACP turn review enforcement', () => {
       modes: null,
       modelLabel: null,
       busy: true,
+      promptInFlight: false,
     }
     const approvals: AgentApprovalRequest[] = []
     await runAcpTurn(
@@ -321,5 +323,59 @@ describe('review helpers', () => {
     for (const p of ['README.md', 'src/github/workflows.ts', 'docs/.github-notes.md']) {
       expect(isSensitiveAgentPath(p)).toBe(false)
     }
+  })
+})
+
+describe('cancelled turns', () => {
+  afterEach(() => {
+    disposeAcpSession('p-cancel')
+    setAcpConnectionFactoryForTests(null)
+  })
+
+  it('never reuses a session whose prompt is still running after cancel', async () => {
+    // An agent that ignores session/cancel and never answers the prompt.
+    const hang = () => {
+      const toClient = new PassThrough()
+      const toAgent = new PassThrough()
+      new JsonRpcPeer({
+        input: toAgent,
+        output: toClient,
+        onNotification: () => undefined,
+        onRequest: async (method) => {
+          if (method === 'initialize') return { protocolVersion: 1, agentCapabilities: {}, authMethods: [] }
+          if (method === 'session/new') return { sessionId: `s-${Math.random()}` }
+          return new Promise(() => undefined)
+        },
+      })
+      return AcpAgentConnection.fromStreams({ input: toClient, output: toAgent })
+    }
+    setAcpConnectionFactoryForTests(hang)
+    const acquire = () =>
+      acquireAcpSession({ projectId: 'p-cancel', providerId: 'claude-code', launch: { command: 'x', args: [] }, cwd: '/tmp', fresh: false })
+
+    const { session } = await acquire()
+    const m = manifestFor('/tmp')
+    const ac = new AbortController()
+    const turn = runAcpTurn(
+      { emit: () => undefined, requestApproval: async () => ({ approved: false, scope: 'once' }), cancelGraceMs: 20 },
+      {
+        payload: { streamId: 's', userText: 'go', threadSnapshot: [], activeContext: { openTabs: [], chatMode: 'fast' } },
+        manifest: m,
+        root: m.roots[0]!,
+        providerId: 'claude-code',
+        providerLabel: 'Claude Code',
+        loginHint: '',
+        session,
+        sessionIsFresh: false,
+        signal: ac.signal,
+      },
+    )
+    ac.abort(new Error('cancelled'))
+    await expect(turn).rejects.toThrow(/cancelled/)
+    expect(session.promptInFlight).toBe(true)
+
+    const next = await acquire()
+    expect(next.reused).toBe(false)
+    expect(next.session).not.toBe(session)
   })
 })

@@ -18,6 +18,11 @@ export type ManagedAcpSession = {
   /** Human label for the model the agent reports (e.g. "Opus 5.5", "grok-4.6"). */
   modelLabel: string | null
   busy: boolean
+  /**
+   * A `session/prompt` request has not settled yet. A turn can end (cancel timeout) while
+   * the agent is still working on it; such a session is never reused and gets disposed.
+   */
+  promptInFlight: boolean
 }
 
 type ConnectionFactory = (spec: AcpLaunchSpec) => AcpAgentConnection
@@ -71,7 +76,8 @@ export async function acquireAcpSession(input: {
       existing.providerId === input.providerId &&
       existing.cwd === input.cwd &&
       existing.conn.isAlive &&
-      !existing.busy
+      !existing.busy &&
+      !existing.promptInFlight
     if (reusable) return { session: existing, reused: true }
     disposeAcpSession(input.projectId)
   }
@@ -89,6 +95,7 @@ export async function acquireAcpSession(input: {
       modes: created.modes ?? null,
       modelLabel: modelLabelFrom(init, created),
       busy: false,
+      promptInFlight: false,
     }
     sessions.set(input.projectId, session)
     return { session, reused: false }
@@ -98,9 +105,13 @@ export async function acquireAcpSession(input: {
   }
 }
 
-export function disposeAcpSession(projectId: string): void {
+/** Stops the project's agent session. With `only`, does nothing if that session was already replaced. */
+export function disposeAcpSession(projectId: string, only?: ManagedAcpSession): void {
   const s = sessions.get(projectId)
-  if (!s) return
+  if (!s || (only && s !== only)) {
+    only?.conn.dispose()
+    return
+  }
   sessions.delete(projectId)
   s.conn.dispose()
 }

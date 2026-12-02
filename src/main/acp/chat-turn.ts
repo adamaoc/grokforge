@@ -65,11 +65,19 @@ export async function runAcpChatTurn(
   let reported = false
   const reportChanges = async () => {
     if (reported || checkpoints.size === 0) return
-    reported = true
     const changes = await collectTurnChanges(projectId, manifest, checkpoints)
     if (changes.roots.length > 0) {
       ctx.emit({ streamId: payload.streamId, phase: 'turn_changes', changes })
     }
+    // Only after a successful report, so a failure here can be retried on the error path.
+    reported = true
+  }
+  /**
+   * An agent that is still working on its prompt (cancel timed out) or has died must not
+   * be reused: stop it so it cannot keep writing or answer the next turn's prompts.
+   */
+  const retireIfUnsettled = () => {
+    if (session.promptInFlight || !session.conn.isAlive) disposeAcpSession(projectId, session)
   }
 
   try {
@@ -100,11 +108,12 @@ export async function runAcpChatTurn(
       },
     )
   } catch (e) {
-    await reportChanges().catch(() => undefined)
+    // Stop a still-running agent before measuring what the turn changed.
+    retireIfUnsettled()
+    await reportChanges().catch((err: unknown) => console.warn('[GrokForge][checkpoints] report failed:', err))
     throw e
   } finally {
     session.busy = false
-    // A dead agent (crash, sign-out) gets a fresh process on the next turn.
-    if (!session.conn.isAlive) disposeAcpSession(projectId)
+    retireIfUnsettled()
   }
 }

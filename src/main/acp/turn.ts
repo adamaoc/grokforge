@@ -60,6 +60,8 @@ export type AcpTurnDeps = {
   /** Runs after the agent finishes and before `done` is emitted (e.g. report turn changes). */
   beforeDone?: () => Promise<void>
   newRequestId?: () => string
+  /** How long to wait for the agent to acknowledge a cancel (default 5s). */
+  cancelGraceMs?: number
 }
 
 export type AcpTurnInput = {
@@ -707,7 +709,10 @@ export async function runAcpTurn(deps: AcpTurnDeps, input: AcpTurnInput): Promis
   const abortWait = new Promise<never>((_, reject) => {
     const onAbort = () => {
       conn.cancel(sessionId)
-      graceTimer = setTimeout(() => reject(signal.reason ?? new Error('cancelled')), CANCEL_GRACE_MS)
+      graceTimer = setTimeout(
+        () => reject(signal.reason ?? new Error('cancelled')),
+        deps.cancelGraceMs ?? CANCEL_GRACE_MS,
+      )
     }
     if (signal.aborted) onAbort()
     else signal.addEventListener('abort', onAbort, { once: true })
@@ -717,7 +722,13 @@ export async function runAcpTurn(deps: AcpTurnDeps, input: AcpTurnInput): Promis
   try {
     let result: Awaited<ReturnType<typeof conn.prompt>>
     try {
-      result = await Promise.race([conn.prompt(sessionId, buildPromptBlocks(input, planFallback)), abortWait])
+      session.promptInFlight = true
+      const prompt = conn.prompt(sessionId, buildPromptBlocks(input, planFallback))
+      prompt.then(
+        () => (session.promptInFlight = false),
+        () => (session.promptInFlight = false),
+      )
+      result = await Promise.race([prompt, abortWait])
     } catch (e) {
       if (signal.aborted) throw signal.reason
       throw new AcpTurnError(friendlyAcpError(e, input.providerLabel, input.loginHint))

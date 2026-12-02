@@ -63,7 +63,26 @@ the PTY terminal stays human-only.
 | Work + **Auto-accept** | `acceptEdits` | Edits auto-allowed; commands and deletes still ask |
 | **Plan** | `plan` | Agent plans; when the agent has no plan mode, a plan-only instruction is added |
 
-Reads, searches, and "think" steps are always auto-allowed.
+Reads, searches, and "think" steps are always auto-allowed. Mode switches (e.g. Claude
+leaving plan mode) always ask; when the agent offers several ways to continue, the card
+shows each by name. Options that would leave GrokForge's review model (Claude's "bypass
+permissions" and "auto" modes) are never offered or picked.
+
+GrokForge enforces this on its own side too, not only through the agent's mode:
+
+- `fs/write_text_file` writes only content the user approved (the exact diff, or the
+  old/new snippet applied to the file). Any other write in Review edits gets its own
+  card; Plan refuses writes until the user approves leaving plan mode.
+- Sensitive paths always ask, even in Auto-accept or after "Allow all edits this turn":
+  `.git`, hooks (`.husky`, `lefthook.yml`, `.pre-commit-config.yaml`), agent/editor
+  settings (`.claude`, `.grok`, `.cursor`, `.vscode`, `.idea`), `.mcp.json`, CI
+  workflows, and `.gitignore` (it decides what checkpoints capture). See
+  `src/main/acp/sensitive-paths.ts`.
+- "Allow all edits this turn" covers edit and move requests only, never commands or
+  deletes, even when their payload carries a diff.
+- Agent reads and writes resolve symlinks and must stay inside a project root.
+- A cancelled turn whose prompt has not settled (the agent ignored `session/cancel` for
+  5 s) stops the agent process; its session is never reused.
 
 ### Sessions
 
@@ -89,7 +108,9 @@ the work tree is the root, so the user's own `.git` is never touched. The root's
 `dist/`, …). After the turn (including failed or cancelled turns) GrokForge diffs against
 the snapshot and sends `turn_changes`. The reply's changes card shows each file's diff
 and can revert one file or undo the whole turn. Because it diffs the disk, it also
-catches changes made by agent shell commands.
+catches changes made by agent shell commands. The change list is recorded next to the
+shadow repo (`turns/<checkpoint>.json`); revert only acts on paths on that list, deletes
+a file only when the turn added it, and never touches `.git`.
 
 ## Known gaps / next steps
 
